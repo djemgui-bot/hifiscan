@@ -1,33 +1,33 @@
 #!/usr/bin/env python3
-"""Détecte les téléphones (Android / iPhone) branchés à l'ordinateur.
+"""Détecte les téléphones branchés à l'ordinateur (Android et iPhone).
 
-Fonctionne sous Linux, macOS et Windows, sans dépendance Python externe.
+Trois méthodes, de la plus précise à la plus simple :
+  1. Android : `adb` (Android Platform Tools) donne la marque, le modèle et la
+     version d'Android. Le débogage USB doit être activé sur le téléphone.
+  2. iPhone/iPad : `idevice_id` et `ideviceinfo` (libimobiledevice) donnent le
+     nom, le modèle et la version d'iOS. Le téléphone doit faire confiance à
+     l'ordinateur.
+  3. Scan USB : repère les fabricants de téléphones connus à partir de
+     l'identifiant USB (VID). Marche sans aucun outil à installer, mais donne
+     seulement la marque.
 
-Méthodes utilisées (chacune est ignorée si l'outil n'est pas installé) :
-  1. adb           - Android avec le débogage USB activé (modèle, version...)
-  2. fastboot      - Android en mode bootloader
-  3. libimobiledevice (idevice_id / ideviceinfo) - iPhone / iPad
-  4. Énumération USB du système - tout téléphone branché, même sans pilote
-     (identifié par l'identifiant fabricant USB)
+Fonctionne sous Linux, macOS et Windows, avec Python 3.8+ et sa seule
+bibliothèque standard.
 
 Usage :
-  python3 detect_phone.py          # affichage lisible
-  python3 detect_phone.py --json   # sortie JSON
-Code de sortie : 0 si au moins un téléphone est trouvé, 1 sinon.
+    python3 detect_phone.py          # affichage lisible
+    python3 detect_phone.py --json   # sortie JSON
 """
 
-from __future__ import annotations
-
 import argparse
+import glob
 import json
+import os
 import platform
-import re
 import shutil
 import subprocess
-import sys
-from pathlib import Path
 
-# Identifiants fabricants USB (VID) de marques de téléphones.
+# Identifiants USB (vendor ID) des principaux fabricants de téléphones.
 PHONE_VENDORS = {
     "05ac": "Apple",
     "04e8": "Samsung",
@@ -41,328 +41,260 @@ PHONE_VENDORS = {
     "0bb4": "HTC",
     "22d9": "OPPO / Realme",
     "2d95": "Vivo",
-    "2e04": "Nokia (HMD)",
-    "19d2": "ZTE",
     "0b05": "Asus",
-    "17ef": "Lenovo",
+    "2e04": "HMD (Nokia)",
+    "19d2": "ZTE",
     "2ae5": "Fairphone",
-    "0e8d": "MediaTek (appareil Android)",
-    "05c6": "Qualcomm (appareil Android)",
-    "1bbb": "Alcatel (TCL)",
+    "0e8d": "MediaTek (téléphone générique)",
+    "05c6": "Qualcomm (téléphone générique)",
 }
 
-# Ces fabricants produisent aussi claviers, souris, hubs... : on n'accepte
-# leurs périphériques que si le nom ressemble à un téléphone/tablette.
-AMBIGUOUS_VENDORS = {"05ac", "04e8", "0b05", "17ef", "1004", "0fce", "05c6", "12d1", "19d2"}
-
-PHONE_KEYWORDS = re.compile(
-    r"iphone|ipad|ipod|android|galaxy|pixel|phone|mobile|mtp|adb|"
-    r"redmi|xiaomi|oneplus|moto|xperia|nexus|smartphone|handset",
-    re.IGNORECASE,
-)
-
-# Plage de product ID USB utilisée par Apple pour iPhone/iPad/iPod.
-APPLE_IOS_PIDS = range(0x1290, 0x12B0)
+# Apple fabrique aussi des claviers, souris, hubs… On ne garde que les
+# appareils iOS : leurs product IDs sont dans cette plage, ou leur nom le dit.
+APPLE_IOS_PID_RANGE = (0x1290, 0x12FF)
+APPLE_IOS_NAMES = ("iphone", "ipad", "ipod")
 
 
-def run(cmd: list[str], timeout: float = 10) -> str | None:
-    """Exécute une commande et renvoie sa sortie, ou None si impossible."""
-    if not shutil.which(cmd[0]):
-        return None
+def run(cmd, timeout=10):
+    """Lance une commande et renvoie sa sortie, ou None si elle échoue."""
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        out = subprocess.run(cmd, capture_output=True, text=True,
+                             timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return res.stdout
+    if out.returncode != 0:
+        return None
+    return out.stdout
 
 
-# --------------------------------------------------------------------------
-# 1. adb
-# --------------------------------------------------------------------------
-def detect_adb() -> list[dict]:
+# --- 1. Android via adb -----------------------------------------------------
+
+def detect_adb():
+    if not shutil.which("adb"):
+        return None  # outil absent
     out = run(["adb", "devices", "-l"])
     if out is None:
         return []
     phones = []
     for line in out.splitlines()[1:]:
         parts = line.split()
-        if len(parts) < 2 or line.startswith("*"):
+        if len(parts) < 2:
             continue
         serial, state = parts[0], parts[1]
-        info = dict(p.split(":", 1) for p in parts[2:] if ":" in p)
-        phone = {
-            "source": "adb",
-            "os": "Android",
-            "serial": serial,
-            "state": state,
-            "model": info.get("model", "").replace("_", " ") or None,
-        }
+        phone = {"type": "Android", "methode": "adb", "serie": serial,
+                 "etat": state}
         if state == "device":
-            props = {
-                "brand": "ro.product.brand",
-                "manufacturer": "ro.product.manufacturer",
-                "model": "ro.product.model",
-                "android_version": "ro.build.version.release",
-                "sdk": "ro.build.version.sdk",
-            }
-            for key, prop in props.items():
+            for key, prop in (("marque", "ro.product.manufacturer"),
+                              ("modele", "ro.product.model"),
+                              ("version", "ro.build.version.release")):
                 val = run(["adb", "-s", serial, "shell", "getprop", prop])
                 if val and val.strip():
                     phone[key] = val.strip()
+            if "version" in phone:
+                phone["version"] = "Android " + phone["version"]
         elif state == "unauthorized":
-            phone["hint"] = "Accepte l'autorisation de débogage USB sur l'écran du téléphone."
+            phone["conseil"] = ("Accepte l'autorisation de débogage USB "
+                                "affichée sur le téléphone.")
         phones.append(phone)
     return phones
 
 
-# --------------------------------------------------------------------------
-# 2. fastboot
-# --------------------------------------------------------------------------
-def detect_fastboot() -> list[dict]:
-    out = run(["fastboot", "devices"])
-    if not out:
-        return []
-    return [
-        {"source": "fastboot", "os": "Android (bootloader)", "serial": line.split()[0]}
-        for line in out.splitlines()
-        if line.strip()
-    ]
+# --- 2. iPhone / iPad via libimobiledevice ---------------------------------
 
-
-# --------------------------------------------------------------------------
-# 3. libimobiledevice (iPhone)
-# --------------------------------------------------------------------------
-def detect_ios() -> list[dict]:
+def detect_ios():
+    if not shutil.which("idevice_id"):
+        return None
     out = run(["idevice_id", "-l"])
-    if not out:
+    if out is None:
         return []
     phones = []
-    for udid in out.split():
-        phone = {"source": "libimobiledevice", "os": "iOS", "serial": udid}
-        keys = {
-            "name": "DeviceName",
-            "model": "ProductType",
-            "ios_version": "ProductVersion",
-        }
-        for key, k in keys.items():
-            val = run(["ideviceinfo", "-u", udid, "-k", k])
-            if val and val.strip():
-                phone[key] = val.strip()
-        if len(phone) == 3:
-            phone["hint"] = "Déverrouille l'iPhone et touche « Se fier à cet ordinateur »."
+    for udid in (l.strip() for l in out.splitlines()):
+        if not udid:
+            continue
+        phone = {"type": "iOS", "methode": "libimobiledevice", "serie": udid}
+        if shutil.which("ideviceinfo"):
+            for key, prop in (("nom", "DeviceName"),
+                              ("modele", "ProductType"),
+                              ("version", "ProductVersion")):
+                val = run(["ideviceinfo", "-u", udid, "-k", prop])
+                if val and val.strip():
+                    phone[key] = val.strip()
+            if "version" in phone:
+                phone["version"] = "iOS " + phone["version"]
+            if len(phone) == 3:
+                phone["conseil"] = ("Déverrouille le téléphone et touche "
+                                    "« Faire confiance ».")
+        phone["marque"] = "Apple"
         phones.append(phone)
     return phones
 
 
-# --------------------------------------------------------------------------
-# 4. Énumération USB
-# --------------------------------------------------------------------------
-def usb_linux() -> list[dict]:
-    devices = []
-    for dev in Path("/sys/bus/usb/devices").glob("*"):
-        vid_file = dev / "idVendor"
-        if not vid_file.exists():
-            continue
+# --- 3. Scan USB générique --------------------------------------------------
 
-        def read(name: str) -> str | None:
+def usb_devices_linux():
+    """Renvoie (vid, pid, nom) pour chaque appareil USB, via /sys."""
+    devices = []
+    for path in glob.glob("/sys/bus/usb/devices/*"):
+        def read(name, base=path):
             try:
-                return (dev / name).read_text().strip()
+                with open(os.path.join(base, name)) as f:
+                    return f.read().strip()
             except OSError:
-                return None
-
-        devices.append({
-            "vid": read("idVendor"),
-            "pid": read("idProduct"),
-            "manufacturer": read("manufacturer"),
-            "product": read("product"),
-            "serial": read("serial"),
-        })
+                return ""
+        vid = read("idVendor")
+        if vid:
+            name = " ".join(filter(None, (read("manufacturer"),
+                                          read("product"))))
+            devices.append((vid.lower(), read("idProduct").lower(), name,
+                            read("serial")))
     return devices
 
 
-def usb_macos() -> list[dict]:
+def usb_devices_macos():
+    out = run(["system_profiler", "SPUSBDataType", "-json"], timeout=30)
+    if out is None:
+        return []
     devices = []
-    for datatype in ("SPUSBDataType", "SPUSBHostDataType"):
-        out = run(["system_profiler", datatype, "-json"], timeout=30)
-        if not out:
-            continue
-        try:
-            data = json.loads(out)
-        except json.JSONDecodeError:
-            continue
 
-        def walk(node):
-            if isinstance(node, dict):
-                vid = node.get("vendor_id") or node.get("USBDeviceKeyVendorID")
-                pid = node.get("product_id") or node.get("USBDeviceKeyProductID")
-                if vid:
-                    m_vid = re.search(r"0x([0-9a-fA-F]{1,4})", str(vid))
-                    m_pid = re.search(r"0x([0-9a-fA-F]{1,4})", str(pid or ""))
-                    devices.append({
-                        "vid": m_vid.group(1).zfill(4).lower() if m_vid else None,
-                        "pid": m_pid.group(1).zfill(4).lower() if m_pid else None,
-                        "manufacturer": node.get("manufacturer")
-                        or node.get("USBDeviceKeyVendorName"),
-                        "product": node.get("_name"),
-                        "serial": node.get("serial_num")
-                        or node.get("USBDeviceKeySerialNumber"),
-                    })
-                for v in node.values():
-                    walk(v)
-            elif isinstance(node, list):
-                for v in node:
-                    walk(v)
+    def walk(items):
+        for item in items:
+            vid = item.get("vendor_id", "")
+            pid = item.get("product_id", "")
+            # Formats possibles : "0x05ac" ou "0x05ac  (Apple Inc.)"
+            vid = vid.split()[0].lower().replace("0x", "") if vid else ""
+            pid = pid.split()[0].lower().replace("0x", "") if pid else ""
+            if vid:
+                devices.append((vid, pid, item.get("_name", ""),
+                                item.get("serial_num", "")))
+            walk(item.get("_items", []))
 
-        walk(data)
-        if devices:
-            break
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return []
+    for key in data:
+        walk(data[key])
     return devices
 
 
-def usb_windows() -> list[dict]:
-    ps = (
-        "Get-CimInstance Win32_PnPEntity | "
-        "Where-Object { $_.PNPDeviceID -like 'USB\\VID_*' -or $_.PNPClass -eq 'WPD' } | "
-        "Select-Object Name, Manufacturer, PNPDeviceID, PNPClass | ConvertTo-Json"
-    )
+def usb_devices_windows():
+    ps = ("Get-PnpDevice -PresentOnly | "
+          "Where-Object { $_.InstanceId -match '^USB\\\\VID_' } | "
+          "Select-Object InstanceId, FriendlyName | ConvertTo-Json")
     out = run(["powershell", "-NoProfile", "-Command", ps], timeout=30)
-    if not out or not out.strip():
+    if not out:
         return []
     try:
         data = json.loads(out)
-    except json.JSONDecodeError:
+    except ValueError:
         return []
     if isinstance(data, dict):
         data = [data]
     devices = []
-    for d in data:
-        pnp = d.get("PNPDeviceID") or ""
-        m = re.search(r"VID_([0-9A-F]{4})&PID_([0-9A-F]{4})", pnp, re.IGNORECASE)
-        devices.append({
-            "vid": m.group(1).lower() if m else None,
-            "pid": m.group(2).lower() if m else None,
-            "manufacturer": d.get("Manufacturer"),
-            "product": d.get("Name"),
-            "serial": pnp.rsplit("\\", 1)[-1] if "\\" in pnp else None,
-            "wpd": d.get("PNPClass") == "WPD",
-        })
+    for item in data:
+        inst = (item.get("InstanceId") or "").upper()
+        # Exemple : USB\VID_04E8&PID_6860\R58M12345
+        try:
+            ids = inst.split("\\")[1]
+            vid = ids.split("VID_")[1][:4].lower()
+            pid = ids.split("PID_")[1][:4].lower()
+        except IndexError:
+            continue
+        if "&MI_" in ids:  # sous-interface d'un appareil déjà listé
+            continue
+        serial = inst.split("\\")[2] if inst.count("\\") >= 2 else ""
+        devices.append((vid, pid, item.get("FriendlyName") or "", serial))
     return devices
 
 
-def looks_like_phone(dev: dict) -> bool:
-    vid = (dev.get("vid") or "").lower()
-    text = " ".join(str(dev.get(k) or "") for k in ("manufacturer", "product"))
-    if dev.get("wpd"):  # Windows Portable Device = téléphone/lecteur en MTP
-        return True
-    if vid not in PHONE_VENDORS:
-        return bool(PHONE_KEYWORDS.search(text)) and "hub" not in text.lower()
-    if vid == "05ac":
-        try:
-            if int(dev.get("pid") or "0", 16) in APPLE_IOS_PIDS:
-                return True
-        except ValueError:
-            pass
-        return bool(re.search(r"iphone|ipad|ipod", text, re.IGNORECASE))
-    if vid in AMBIGUOUS_VENDORS:
-        return bool(PHONE_KEYWORDS.search(text))
-    return True
-
-
-def detect_usb() -> list[dict]:
+def detect_usb():
     system = platform.system()
     if system == "Linux":
-        devices = usb_linux()
+        devices = usb_devices_linux()
     elif system == "Darwin":
-        devices = usb_macos()
+        devices = usb_devices_macos()
     elif system == "Windows":
-        devices = usb_windows()
+        devices = usb_devices_windows()
     else:
-        devices = []
+        return None
 
     phones, seen = [], set()
-    for dev in devices:
-        if not looks_like_phone(dev):
+    for vid, pid, name, serial in devices:
+        brand = PHONE_VENDORS.get(vid)
+        if not brand:
             continue
-        key = (dev.get("vid"), dev.get("pid"), dev.get("serial"))
-        if key in seen:
+        if vid == "05ac":
+            try:
+                pid_num = int(pid, 16)
+            except ValueError:
+                pid_num = 0
+            in_range = APPLE_IOS_PID_RANGE[0] <= pid_num <= APPLE_IOS_PID_RANGE[1]
+            if not in_range and not any(n in name.lower()
+                                        for n in APPLE_IOS_NAMES):
+                continue
+        key = (vid, pid, serial)
+        if key in seen:  # Windows liste parfois plusieurs interfaces
             continue
         seen.add(key)
-        vid = (dev.get("vid") or "").lower()
-        phones.append({
-            "source": "usb",
-            "brand": PHONE_VENDORS.get(vid) or dev.get("manufacturer"),
-            "manufacturer": dev.get("manufacturer"),
-            "product": dev.get("product"),
-            "usb_id": f"{dev.get('vid')}:{dev.get('pid')}",
-            "serial": dev.get("serial"),
-        })
+        phones.append({"type": "USB", "methode": "scan USB", "marque": brand,
+                       "nom": name, "usb_id": f"{vid}:{pid}",
+                       "serie": serial})
     return phones
 
 
-# --------------------------------------------------------------------------
-# Affichage
-# --------------------------------------------------------------------------
-LABELS = {
-    "source": "Détecté via",
-    "os": "Système",
-    "brand": "Marque",
-    "manufacturer": "Fabricant",
-    "name": "Nom",
-    "model": "Modèle",
-    "product": "Produit",
-    "android_version": "Version Android",
-    "sdk": "SDK",
-    "ios_version": "Version iOS",
-    "state": "État",
-    "usb_id": "ID USB",
-    "serial": "N° de série",
-    "hint": "Conseil",
-}
+# --- Programme principal -----------------------------------------------------
 
-
-def print_report(phones: list[dict], tools: dict[str, bool]) -> None:
-    print(f"Système hôte : {platform.system()} {platform.release()}")
-    print("Outils : " + ", ".join(f"{t} {'✓' if ok else '✗'}" for t, ok in tools.items()))
-    print()
-    if not phones:
-        print("Aucun téléphone détecté.\n")
-        print("Vérifie que :")
-        print("  • le câble transfère des données (pas seulement la charge) ;")
-        print("  • le téléphone est déverrouillé ;")
-        print("  • Android : mode USB « Transfert de fichiers » et, pour plus de détails,")
-        print("    « Débogage USB » activé (Options pour les développeurs) + adb installé ;")
-        print("  • iPhone : « Se fier à cet ordinateur » accepté + libimobiledevice installé.")
-        return
-    print(f"{len(phones)} téléphone(s) détecté(s) :\n")
-    for i, phone in enumerate(phones, 1):
-        print(f"[{i}]")
-        for key, label in LABELS.items():
-            if phone.get(key):
-                print(f"    {label:<16}: {phone[key]}")
-        print()
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Détecte les téléphones branchés.")
-    parser.add_argument("--json", action="store_true", help="sortie au format JSON")
+def main():
+    parser = argparse.ArgumentParser(
+        description="Détecte les téléphones branchés à l'ordinateur.")
+    parser.add_argument("--json", action="store_true",
+                        help="affiche le résultat en JSON")
     args = parser.parse_args()
 
-    tools = {t: shutil.which(t) is not None for t in ("adb", "fastboot", "idevice_id")}
+    results = {"adb": detect_adb(), "ios": detect_ios(), "usb": detect_usb()}
 
-    detailed = detect_adb() + detect_fastboot() + detect_ios()
-    usb = detect_usb()
-
-    # Évite les doublons : un appareil déjà vu par adb/iOS n'est pas répété en USB.
-    known_serials = {p.get("serial") for p in detailed if p.get("serial")}
-    phones = detailed + [p for p in usb if p.get("serial") not in known_serials]
+    # Les téléphones déjà décrits par adb/libimobiledevice ne sont pas
+    # répétés par le scan USB (on compare les numéros de série).
+    precise = (results["adb"] or []) + (results["ios"] or [])
+    known_serials = {p.get("serie", "").lower() for p in precise}
+    usb_only = [p for p in (results["usb"] or [])
+                if not p.get("serie") or p["serie"].lower() not in known_serials]
+    phones = precise + usb_only
 
     if args.json:
-        print(json.dumps({"host": platform.system(), "tools": tools, "phones": phones},
-                         indent=2, ensure_ascii=False))
+        print(json.dumps({"telephones": phones,
+                          "outils": {"adb": results["adb"] is not None,
+                                     "libimobiledevice":
+                                         results["ios"] is not None}},
+                         ensure_ascii=False, indent=2))
+        return 0 if phones else 1
+
+    if not phones:
+        print("Aucun téléphone détecté.")
+        print("- Vérifie le câble (certains ne font que la charge).")
+        print("- Déverrouille le téléphone ; sur Android, choisis le mode "
+              "« Transfert de fichiers ».")
     else:
-        print_report(phones, tools)
+        print(f"{len(phones)} téléphone(s) détecté(s) :\n")
+        for i, p in enumerate(phones, 1):
+            title = " ".join(filter(None, (p.get("marque"), p.get("modele"))))
+            print(f"[{i}] {title or p.get('nom') or 'Appareil inconnu'}")
+            for key, label in (("nom", "Nom"), ("version", "Système"),
+                               ("serie", "N° de série"), ("usb_id", "ID USB"),
+                               ("etat", "État"), ("methode", "Détecté par"),
+                               ("conseil", "Conseil")):
+                if p.get(key):
+                    print(f"    {label:12}: {p[key]}")
+            print()
+
+    if results["adb"] is None:
+        print("Astuce : installe Android Platform Tools (adb) pour avoir le "
+              "modèle exact d'un Android.")
+    if results["ios"] is None:
+        print("Astuce : installe libimobiledevice pour avoir le modèle exact "
+              "d'un iPhone.")
     return 0 if phones else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
