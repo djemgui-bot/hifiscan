@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pianotuner"
+version = "1.0.0"
+description = "Accordeur de piano professionnel : inharmonicité, accord étiré sur mesure, stroboscope"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.22", "PySide6>=6.5", "sounddevice>=0.4"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+pianotuner = "pianotuner.cli:main"
+
+[tool.setuptools]
+packages = ["pianotuner", "pianotuner.gui"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
