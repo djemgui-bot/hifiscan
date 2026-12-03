@@ -27,6 +27,15 @@ l'accord note par note avec un **stroboscope** au centième de cent.
 Précision vérifiée par les tests : lecture des partiels à mieux que 0,01 cent sur
 signal propre, B retrouvé à moins de 3 %.
 
+### Démarrage rapide (Linux)
+
+```bash
+bash lancer.sh --demo   # piano virtuel, sans micro
+bash lancer.sh          # avec le micro
+```
+
+La première fois, le script installe tout seul ce qu'il faut.
+
 ### Installation
 
 ```bash
